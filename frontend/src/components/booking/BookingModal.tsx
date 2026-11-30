@@ -297,7 +297,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
         if (isPendingApproval) {
           toast.success('Đã gửi yêu cầu đặt phòng hội nghị, đang chờ ban quản lý phê duyệt!');
         } else {
-          toast.success('Đặt phòng thành công! Mã QR đã sẵn sàng.');
+          toast.success('Đặt phòng thành công! Khi đến giờ, hãy quét mã QR tại cửa phòng để nhận phòng.');
         }
         onSuccess(res.data);
         onClose();

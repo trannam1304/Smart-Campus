@@ -1,170 +1,195 @@
 package com.smartcampus.backend.service.impl;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartcampus.backend.dto.response.CheckinResponse;
 import com.smartcampus.backend.entity.Booking;
 import com.smartcampus.backend.entity.Booking.BookingStatus;
 import com.smartcampus.backend.entity.Room;
+import com.smartcampus.backend.entity.User;
 import com.smartcampus.backend.exception.ConflictException;
 import com.smartcampus.backend.exception.ResourceNotFoundException;
 import com.smartcampus.backend.repository.BookingRepository;
 import com.smartcampus.backend.repository.RoomRepository;
+import com.smartcampus.backend.repository.UserRepository;
 import com.smartcampus.backend.service.CheckinService;
+import com.smartcampus.backend.util.QrCodeUtil;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Triển khai nghiệp vụ Checkin. Liên quan: FR-5.2 (quét mã QR nhận phòng).
+ * Triển khai nghiệp vụ Check-in bằng mã QR tĩnh dán tại cửa phòng (FR-5.2)
+ * và tự động thu hồi phòng quá hạn (FR-5.3).
  *
- * <p>Luồng check-in theo SRS FR-5.2:
+ * <p>Luồng xử lý xác thực Check-in (End-to-End):
  * <ol>
- *   <li>Tìm booking theo mã QR quét được.</li>
- *   <li>Kiểm tra trạng thái phải là CONFIRMED (chưa check-in, chưa hủy).</li>
- *   <li>Kiểm tra cửa sổ thời gian: now ∈ [start−15m, start+15m].
- *       Quét sớm hơn start−15m → từ chối. Quét muộn hơn start+15m → auto-release.</li>
- *   <li>Cập nhật booking thành IN_USE, ghi nhận checkinTime.</li>
- *   <li>Cập nhật phòng sang trạng thái đang sử dụng (BOOKED).</li>
+ *   <li>Xác thực chữ ký HMAC-SHA256 của mã QR tĩnh và danh tính sinh viên từ JWT.</li>
+ *   <li>Đối chiếu đơn đặt phòng hợp lệ thỏa mãn đồng thời 4 điều kiện:
+ *       (a) room_id trùng phòng trên mã QR,
+ *       (b) user_id là người đặt hoặc thành viên trong nhóm,
+ *       (c) status = CONFIRMED,
+ *       (d) now() nằm trong cửa sổ [start_time - 15 phút, start_time + 15 phút].</li>
+ *   <li>Cập nhật status = IN_USE và checkin_time = now() trong transaction với Optimistic Locking (@Version).
+ *       Nếu quét lại lần thứ hai trả về 409 Conflict báo đã check-in.</li>
+ *   <li>Scheduled Job (mỗi 1 phút) tự động thu hồi các đơn CONFIRMED quá 15 phút sang CANCELLED_AUTO.</li>
  * </ol>
- *
- * <p>Optimistic Locking (@Version trên Booking) xử lý trường hợp nhiều sinh viên
- * cùng quét QR cùng một lượt đặt tại giờ cao điểm.
  */
 @Service
 @RequiredArgsConstructor
 @Transactional
 public class CheckinServiceImpl implements CheckinService {
 
-    // Cửa sổ check-in: 15 phút trước và 15 phút sau giờ hẹn (P-EARLY-IN / P-LATE-IN / P-GRACE)
+    private static final ZoneId TZ = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int CHECKIN_WINDOW_MINUTES = 15;
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
 
     private final BookingRepository bookingRepository;
     private final RoomRepository roomRepository;
+    private final UserRepository userRepository;
+    private final ObjectMapper objectMapper;
+    private final NamedParameterJdbcTemplate jdbc;
+
+    @Value("${app.qr.secret:smart-campus-room-qr-secret-key-2026}")
+    private String qrSecret = "smart-campus-room-qr-secret-key-2026";
 
     @Override
-    public CheckinResponse checkIn(String qrCode) {
-        // Bước 1: Tìm booking qua mã QR hoặc mã đặt phòng (hỗ trợ nhiều định dạng mã)
-        Booking booking = null;
-        String scannedStudentCode = null;
-        String trimmed = qrCode != null ? qrCode.trim() : "";
+    public CheckinResponse checkIn(String qrPayload, String userEmail) {
+        if (userEmail == null || userEmail.isBlank()) {
+            throw new IllegalArgumentException("Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập để check-in.");
+        }
 
-        // 1.1 Tìm theo qrCode trực tiếp trong bảng bookings
-        booking = bookingRepository.findByQrCode(trimmed).orElse(null);
+        // Bước 1: Parse JSON payload và xác thực chữ ký HMAC-SHA256 của mã QR tĩnh
+        ParsedRoomQr parsedQr = parseAndVerifyRoomQr(qrPayload);
 
-        // 1.2 Thử tìm theo mã QR nếu người dùng gõ thiếu tiền tố "QR-"
-        if (booking == null && !trimmed.isEmpty()) {
-            if (!trimmed.startsWith("QR-")) {
-                booking = bookingRepository.findByQrCode("QR-" + trimmed).orElse(null);
+        Room room = findRoomByCode(parsedQr.roomId());
+        if (room.getStatus() == Room.RoomStatus.MAINTENANCE) {
+            throw new ConflictException("Phòng " + room.getRoomCode() + " đang bảo trì, không thể nhận phòng.");
+        }
+
+        if (parsedQr.floor() != null) {
+            Integer dbFloor = findRoomFloor(room.getId(), room.getRoomCode());
+            if (dbFloor != null && !dbFloor.equals(parsedQr.floor())) {
+                throw new IllegalArgumentException("Thông tin tầng trên mã QR không khớp với phòng " + room.getRoomCode() + ".");
             }
         }
 
-        // 1.3 Nếu là mã cá nhân của thành viên: SMART-CAMPUS-{bookingId}-{studentCode}
-        if (booking == null && trimmed.startsWith("SMART-CAMPUS-")) {
-            String[] parts = trimmed.split("-");
-            if (parts.length >= 3) {
-                try {
-                    Long bId = Long.parseLong(parts[2]);
-                    booking = bookingRepository.findById(bId).orElse(null);
-                    if (parts.length >= 4) {
-                        scannedStudentCode = parts[3];
-                    }
-                } catch (NumberFormatException ignored) {}
+        User currentUser = userRepository.findByEmail(userEmail)
+                .or(() -> userRepository.findByStudentCode(userEmail))
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy tài khoản sinh viên: " + userEmail));
+
+        // Bước 2: Đối chiếu đơn đặt phòng của người dùng (chủ phòng hoặc thành viên) tại phòng này
+        LocalDateTime now = LocalDateTime.now(TZ);
+        List<BookingStatus> candidateStatuses = List.of(
+                BookingStatus.CONFIRMED,
+                BookingStatus.IN_USE,
+                BookingStatus.PENDING_APPROVAL
+        );
+        List<Booking> userRoomBookings = bookingRepository.findUserBookingsForRoomAndStatuses(
+                room.getId(), currentUser.getId(), candidateStatuses);
+
+        // 2.1 Kiểm tra nếu đơn đang trong khung giờ đã được check-in trước đó -> 409 Conflict
+        for (Booking b : userRoomBookings) {
+            if (b.getStatus() == BookingStatus.IN_USE) {
+                LocalDateTime start = resolveStartDateTime(b);
+                LocalDateTime end = resolveEndDateTime(b);
+                LocalDateTime earliest = start.minusMinutes(CHECKIN_WINDOW_MINUTES);
+                if (!now.isBefore(earliest) && !now.isAfter(end)) {
+                    throw new ConflictException(
+                            "Bạn đã check-in phòng " + room.getRoomCode() + " trước đó rồi.");
+                }
             }
         }
 
-        // 1.4 Nếu là mã đặt phòng dạng số (ID), BK-{id}, BOOKING-{id} hoặc #id
-        if (booking == null && !trimmed.isEmpty()) {
-            String numericOnly = trimmed.replaceAll("[^0-9]", "");
-            if (!numericOnly.isEmpty() && numericOnly.length() <= 10) {
-                try {
-                    Long bId = Long.parseLong(numericOnly);
-                    booking = bookingRepository.findById(bId).orElse(null);
-                } catch (Exception ignored) {}
+        // 2.2 Tìm đơn CONFIRMED thỏa mãn cửa sổ check-in [start_time - 15m, start_time + 15m]
+        Booking matchedBooking = null;
+        Booking upcomingBooking = null;
+        Booking expiredConfirmed = null;
+        Booking pendingBooking = null;
+
+        for (Booking b : userRoomBookings) {
+            if (b.getStatus() == BookingStatus.PENDING_APPROVAL) {
+                if (pendingBooking == null) {
+                    pendingBooking = b;
+                }
+                continue;
+            }
+            if (b.getStatus() != BookingStatus.CONFIRMED) {
+                continue;
+            }
+
+            LocalDateTime start = resolveStartDateTime(b);
+            LocalDateTime end = resolveEndDateTime(b);
+            LocalDateTime earliest = start.minusMinutes(CHECKIN_WINDOW_MINUTES);
+            LocalDateTime latest = start.plusMinutes(CHECKIN_WINDOW_MINUTES);
+
+            if (!now.isBefore(earliest) && !now.isAfter(latest) && !now.isAfter(end)) {
+                matchedBooking = b;
+                break;
+            }
+
+            if (now.isAfter(latest) && !now.isAfter(end.plusHours(12))) {
+                // Đã quá 15 phút so với giờ hẹn -> đánh dấu quá hạn để tự động thu hồi
+                b.setStatus(BookingStatus.CANCELLED_AUTO);
+                bookingRepository.save(b);
+                if (expiredConfirmed == null) {
+                    expiredConfirmed = b;
+                }
+            } else if (now.isBefore(earliest)) {
+                if (upcomingBooking == null || start.isBefore(resolveStartDateTime(upcomingBooking))) {
+                    upcomingBooking = b;
+                }
             }
         }
 
-        if (booking == null) {
-            throw new ResourceNotFoundException("Mã đặt phòng hoặc mã QR không hợp lệ. Vui lòng kiểm tra lại.");
-        }
-
-        // Bước 2: Kiểm tra trạng thái lượt đặt
-        if (booking.getStatus() != BookingStatus.CONFIRMED && booking.getStatus() != BookingStatus.IN_USE) {
-            if (booking.getStatus() == BookingStatus.CANCELLED_AUTO ||
-                booking.getStatus() == BookingStatus.CANCELLED_USER ||
-                booking.getStatus() == BookingStatus.CANCELLED_ADMIN) {
-                throw new ConflictException("Lượt đặt này đã bị hủy, không thể nhận phòng.");
+        if (matchedBooking == null) {
+            if (expiredConfirmed != null) {
+                LocalDateTime start = resolveStartDateTime(expiredConfirmed);
+                throw new ConflictException(
+                        "Đã quá thời hạn check-in (+15 phút so với giờ hẹn lúc " + start.format(TIME_FMT) +
+                        "). Lượt đặt phòng " + room.getRoomCode() + " đã bị tự động hủy và trả phòng.");
             }
-            if (booking.getStatus() == BookingStatus.COMPLETED ||
-                booking.getStatus() == BookingStatus.COMPLETED_FORCE) {
-                throw new ConflictException("Lượt đặt này đã kết thúc sử dụng.");
+            if (upcomingBooking != null) {
+                LocalDateTime start = resolveStartDateTime(upcomingBooking);
+                LocalDateTime earliest = start.minusMinutes(CHECKIN_WINDOW_MINUTES);
+                throw new ConflictException(
+                        "Chưa đến giờ check-in phòng " + room.getRoomCode() + ". Bạn có thể nhận phòng từ " +
+                        earliest.format(TIME_FMT) + " ngày " + start.toLocalDate() +
+                        " (sớm 15 phút trước giờ bắt đầu " + start.format(TIME_FMT) + ").");
             }
-            if (booking.getStatus() == BookingStatus.PENDING_APPROVAL) {
-                throw new ConflictException("Đơn đặt phòng đang chờ Ban quản lý duyệt, chưa thể nhận phòng.");
+            if (pendingBooking != null) {
+                throw new ConflictException(
+                        "Đơn đặt phòng " + room.getRoomCode() + " đang chờ Ban quản lý duyệt, chưa thể nhận phòng.");
             }
             throw new ConflictException(
-                    "Lượt đặt này không ở trạng thái hợp lệ để nhận phòng (trạng thái hiện tại: " + booking.getStatus() + ").");
+                    "Bạn không có đơn đặt phòng hợp lệ (CONFIRMED) cho phòng " + room.getRoomCode() +
+                    " trong khung giờ hiện tại.");
         }
 
-        // Bước 3: Kiểm tra cửa sổ thời gian check-in (cho phép từ sớm 15 phút đến trễ tối đa 15 phút)
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime startTime = booking.getStartTime();
-        LocalDateTime endTime = booking.getEndTime();
-        LocalDateTime earliestCheckin = startTime.minusMinutes(CHECKIN_WINDOW_MINUTES);
-        LocalDateTime latestCheckin = startTime.plusMinutes(CHECKIN_WINDOW_MINUTES);
-
-        LocalDate today = now.toLocalDate();
-        LocalDate bookingDate = booking.getBookingDate() != null ? booking.getBookingDate() : startTime.toLocalDate();
-
-        if (today.isBefore(bookingDate)) {
-            throw new ConflictException(
-                    "Chưa đến ngày check-in. Lượt đặt của bạn vào ngày " + bookingDate +
-                    " từ " + startTime.toLocalTime() + ".");
-        }
-
-        if (now.isBefore(earliestCheckin)) {
-            throw new ConflictException(
-                    "Chưa đến giờ check-in hôm nay. Bạn có thể nhận phòng từ " +
-                    earliestCheckin.toLocalTime() + " (sớm 15 phút trước giờ bắt đầu " + startTime.toLocalTime() + ").");
-        }
-
-        // Nếu quá 15 phút sau giờ hẹn mà chưa check-in -> Tự động hủy và trả phòng
-        if (booking.getStatus() == BookingStatus.CONFIRMED && now.isAfter(latestCheckin)) {
-            booking.setStatus(BookingStatus.CANCELLED_AUTO);
-            bookingRepository.save(booking);
-            throw new ConflictException(
-                    "Đã quá thời hạn check-in (+15 phút so với giờ hẹn lúc " + startTime.toLocalTime() +
-                    "). Lượt đặt phòng này đã được hệ thống tự động hủy và trả phòng để nhường cho người khác.");
-        }
-
-        if (now.isAfter(endTime)) {
-            throw new ConflictException(
-                    "Lượt đặt này đã quá hạn thời gian sử dụng (kết thúc lúc " + endTime.toLocalTime() + " ngày " + bookingDate + ").");
-        }
-
-        // Bước 4: Check-in thành công → IN_USE
-        booking.setStatus(BookingStatus.IN_USE);
-        if (booking.getCheckinTime() == null) {
-            booking.setCheckinTime(now);
+        // Bước 3: Cập nhật trạng thái sang IN_USE và ghi nhận thời điểm check-in (Optimistic Locking @Version)
+        matchedBooking.setStatus(BookingStatus.IN_USE);
+        if (matchedBooking.getCheckinTime() == null) {
+            matchedBooking.setCheckinTime(now);
         }
 
         try {
-            booking = bookingRepository.save(booking);
+            matchedBooking = bookingRepository.save(matchedBooking);
         } catch (OptimisticLockingFailureException ex) {
             throw new ConflictException(
-                    "Lượt đặt này vừa được người khác check-in. Vui lòng quét lại.");
+                    "Lượt đặt phòng " + room.getRoomCode() + " vừa được check-in bởi thành viên khác.");
         }
 
-        // Bước 5: Kiểm tra trạng thái phòng (không ghi đè BOOKED vào base_status ENUM('AVAILABLE','MAINTENANCE'))
-        Room room = booking.getRoom();
-        if (room != null && room.getStatus() == Room.RoomStatus.MAINTENANCE) {
-            throw new ConflictException("Phòng đang ở trạng thái bảo trì, không thể nhận phòng.");
-        }
-
-        return toResponse(booking, scannedStudentCode);
+        return toResponse(matchedBooking, currentUser);
     }
 
     @Override
@@ -174,7 +199,7 @@ public class CheckinServiceImpl implements CheckinService {
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy lượt đặt với ID: " + bookingId));
 
         if (booking.getStatus() == BookingStatus.COMPLETED || booking.getStatus() == BookingStatus.COMPLETED_FORCE) {
-            CheckinResponse res = toResponse(booking);
+            CheckinResponse res = toResponse(booking, null);
             res.setStatus(BookingStatus.COMPLETED.name());
             res.setMessage("Lượt đặt này đã được hoàn tất hoặc đã trả phòng trước đó.");
             return res;
@@ -183,19 +208,19 @@ public class CheckinServiceImpl implements CheckinService {
         if (booking.getStatus() == BookingStatus.CANCELLED_AUTO ||
             booking.getStatus() == BookingStatus.CANCELLED_USER ||
             booking.getStatus() == BookingStatus.CANCELLED_ADMIN) {
-            CheckinResponse res = toResponse(booking);
+            CheckinResponse res = toResponse(booking, null);
             res.setMessage("Lượt đặt này đã bị hủy trước đó.");
             return res;
         }
 
-        // Cập nhật trạng thái thành COMPLETED (hoàn tất / trả phòng thành công)
+        LocalDateTime now = LocalDateTime.now(TZ);
         booking.setStatus(BookingStatus.COMPLETED);
-        if (booking.getEndTime() != null && LocalDateTime.now().isBefore(booking.getEndTime())) {
-            booking.setEndTime(LocalDateTime.now());
+        if (booking.getEndTime() != null && now.isBefore(booking.getEndTime())) {
+            booking.setEndTime(now);
         }
         booking = bookingRepository.save(booking);
 
-        CheckinResponse res = toResponse(booking);
+        CheckinResponse res = toResponse(booking, null);
         res.setStatus(BookingStatus.COMPLETED.name());
         res.setMessage("Trả phòng thành công. Cảm ơn bạn đã sử dụng dịch vụ!");
         return res;
@@ -204,13 +229,12 @@ public class CheckinServiceImpl implements CheckinService {
     @Override
     @Transactional
     public int autoReleaseExpiredBookings() {
-        LocalDateTime now = LocalDateTime.now();
-        // Cửa sổ check-in muộn tối đa: quá 15 phút sau giờ bắt đầu
+        LocalDateTime now = LocalDateTime.now(TZ);
         LocalDateTime checkinCutoff = now.minusMinutes(CHECKIN_WINDOW_MINUTES);
 
         int count = 0;
 
-        // 1. Tự động hủy và trả phòng cho các booking CONFIRMED quá 15 phút mà chưa ai check-in
+        // 1. Tự động hủy và thu hồi phòng cho các đơn CONFIRMED quá 15 phút sau giờ bắt đầu mà chưa check-in
         List<Booking> overdueConfirmed = bookingRepository.findByStatusAndStartTimeBefore(BookingStatus.CONFIRMED, checkinCutoff);
         for (Booking b : overdueConfirmed) {
             b.setStatus(BookingStatus.CANCELLED_AUTO);
@@ -218,7 +242,7 @@ public class CheckinServiceImpl implements CheckinService {
             count++;
         }
 
-        // 2. Tự động trả phòng cho các booking IN_USE đã hết giờ sử dụng (endTime < now)
+        // 2. Tự động trả phòng cho các đơn IN_USE đã hết giờ sử dụng (endTime < now)
         List<Booking> overdueInUse = bookingRepository.findByStatusAndEndTimeBefore(BookingStatus.IN_USE, now);
         for (Booking b : overdueInUse) {
             b.setStatus(BookingStatus.COMPLETED);
@@ -226,7 +250,7 @@ public class CheckinServiceImpl implements CheckinService {
             count++;
         }
 
-        // 3. Tự động hủy các booking PENDING_APPROVAL quá giờ bắt đầu (+15 phút) mà chưa được duyệt
+        // 3. Tự động hủy các đơn PENDING_APPROVAL quá giờ bắt đầu (+15 phút) mà chưa được duyệt
         List<Booking> overduePending = bookingRepository.findByStatusAndStartTimeBefore(BookingStatus.PENDING_APPROVAL, checkinCutoff);
         for (Booking b : overduePending) {
             b.setStatus(BookingStatus.CANCELLED_AUTO);
@@ -237,11 +261,83 @@ public class CheckinServiceImpl implements CheckinService {
         return count;
     }
 
-    private CheckinResponse toResponse(Booking booking) {
-        return toResponse(booking, null);
+    private ParsedRoomQr parseAndVerifyRoomQr(String qrPayload) {
+        if (qrPayload == null || qrPayload.isBlank()) {
+            throw new IllegalArgumentException("Vui lòng quét mã QR tại cửa phòng.");
+        }
+
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(qrPayload.trim());
+        } catch (Exception ex) {
+            throw new IllegalArgumentException(
+                    "Mã QR không hợp lệ hoặc sai định dạng. Vui lòng quét đúng mã QR tĩnh tại cửa phòng.");
+        }
+
+        if (root == null || !root.isObject()) {
+            throw new IllegalArgumentException("Nội dung mã QR không đúng cấu trúc JSON hợp lệ.");
+        }
+
+        String roomId = root.hasNonNull("roomId") ? root.get("roomId").asText("").trim() : "";
+        String sig = root.hasNonNull("sig") ? root.get("sig").asText("").trim() : "";
+        Integer floor = (root.has("floor") && !root.get("floor").isNull() && root.get("floor").canConvertToInt())
+                ? root.get("floor").asInt()
+                : null;
+
+        if (roomId.isEmpty() || sig.isEmpty()) {
+            throw new IllegalArgumentException("Mã QR thiếu thông tin phòng (roomId) hoặc chữ ký xác thực (sig).");
+        }
+
+        if (!QrCodeUtil.verifyRoomSignature(roomId, sig, qrSecret)) {
+            throw new IllegalArgumentException(
+                    "Chữ ký mã QR không hợp lệ. Vui lòng quét mã QR chính thức do thư viện phát hành.");
+        }
+
+        return new ParsedRoomQr(roomId, floor);
     }
 
-    private CheckinResponse toResponse(Booking booking, String scannedStudentCode) {
+    private Room findRoomByCode(String roomId) {
+        return roomRepository.findByRoomCodeIgnoreCase(roomId)
+                .or(() -> {
+                    if (roomId.contains("-")) {
+                        return roomRepository.findByRoomCodeIgnoreCase(roomId.replace('-', '.'));
+                    }
+                    return java.util.Optional.empty();
+                })
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy phòng có mã: " + roomId));
+    }
+
+    private Integer findRoomFloor(Long roomId, String roomCode) {
+        try {
+            List<Integer> floors = jdbc.query(
+                    "SELECT f.floor_number FROM rooms r JOIN floors f ON f.floor_id = r.floor_id WHERE r.room_id = :roomId",
+                    Map.of("roomId", roomId),
+                    (rs, rowNum) -> rs.getInt("floor_number")
+            );
+            if (!floors.isEmpty()) {
+                return floors.get(0);
+            }
+        } catch (Exception ignored) {}
+
+        if (roomCode != null && roomCode.length() >= 3 && (roomCode.startsWith("L.") || roomCode.startsWith("L-"))) {
+            try {
+                return Integer.parseInt(roomCode.substring(2, 3));
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
+    }
+
+    private LocalDateTime resolveStartDateTime(Booking b) {
+        LocalDate d = b.getBookingDate() != null ? b.getBookingDate() : b.getStartTime().toLocalDate();
+        return LocalDateTime.of(d, b.getStartTime().toLocalTime());
+    }
+
+    private LocalDateTime resolveEndDateTime(Booking b) {
+        LocalDate d = b.getBookingDate() != null ? b.getBookingDate() : b.getEndTime().toLocalDate();
+        return LocalDateTime.of(d, b.getEndTime().toLocalTime());
+    }
+
+    private CheckinResponse toResponse(Booking booking, User actor) {
         CheckinResponse res = new CheckinResponse();
         res.setBookingId(booking.getId());
         res.setRoomCode(booking.getRoom() != null ? booking.getRoom().getRoomCode() : null);
@@ -251,30 +347,20 @@ public class CheckinServiceImpl implements CheckinService {
         res.setCheckinTime(booking.getCheckinTime());
         res.setMessage("Check-in thành công. Phòng đang được sử dụng.");
 
-        String studentCode = scannedStudentCode;
-        String studentName = null;
-        if (scannedStudentCode != null && booking.getBookingMembers() != null) {
-            for (var bm : booking.getBookingMembers()) {
-                if (bm.getUser() != null && scannedStudentCode.equalsIgnoreCase(bm.getUser().getStudentCode())) {
-                    studentName = bm.getUser().getFullName();
-                    break;
-                }
-            }
-        }
-        if (studentName == null && booking.getUser() != null) {
-            studentName = booking.getUser().getFullName();
-            if (studentCode == null) {
-                studentCode = booking.getUser().getStudentCode();
-            }
+        User displayUser = actor != null ? actor : booking.getUser();
+        if (displayUser != null) {
+            res.setStudentCode(displayUser.getStudentCode());
+            res.setStudentName(displayUser.getFullName());
         }
 
-        res.setStudentCode(studentCode);
-        res.setStudentName(studentName);
         int totalMembers = (booking.getBookingMembers() != null && !booking.getBookingMembers().isEmpty())
                 ? booking.getBookingMembers().size()
                 : (booking.getNumberOfPeople() != null ? booking.getNumberOfPeople() : 1);
         res.setTotalMembers(totalMembers);
         res.setCheckedInCount(1);
         return res;
+    }
+
+    private record ParsedRoomQr(String roomId, Integer floor) {
     }
 }

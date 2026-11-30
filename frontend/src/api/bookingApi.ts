@@ -75,7 +75,7 @@ export const createBookingApi = async (data: CreateBookingRequest): Promise<ApiE
       startTime: data.startTime.includes('T') ? data.startTime.split('T')[1].slice(0, 5) : data.startTime,
       endTime: data.endTime.includes('T') ? data.endTime.split('T')[1].slice(0, 5) : data.endTime,
       status: normalizedData.bookingStatus,
-      qrCode: normalizedData.qrCodeData,
+      qrCode: '',
       purpose: data.purpose,
       occupancy: data.occupancy,
       studentCode: data.memberStudentCodes?.[0] || '',
@@ -87,7 +87,7 @@ export const createBookingApi = async (data: CreateBookingRequest): Promise<ApiE
       members: (data.memberStudentCodes || []).map((code) => ({
         studentCode: code,
         studentName: code,
-        qrCode: `SMART-CAMPUS-${normalizedData.bookingId}-${code}`,
+        qrCode: '',
       })),
     };
 

@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { BookingModal } from '../../components/booking/BookingModal';
 import { RoomTimelineModal } from '../../components/booking/RoomTimelineModal';
-import { QRModal } from '../../components/booking/QRModal';
 import { Toast } from '../../components/ui/Toast';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { Room, DeviceCategory } from '../../types/booking';
@@ -57,7 +56,6 @@ export const SearchRoomsPage: React.FC = () => {
   const [timelineRoom, setTimelineRoom] = useState<Room | null>(null);
   const [isBookingOpen, setIsBookingOpen] = useState(false);
   const [isTimelineOpen, setIsTimelineOpen] = useState(false);
-  const [qrData, setQrData] = useState<any>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const toggleEquipment = (id: DeviceCategory) => {
@@ -109,7 +107,7 @@ export const SearchRoomsPage: React.FC = () => {
     if (booking.bookingStatus === 'PENDING_APPROVAL' || booking.status === 'PENDING_APPROVAL') {
       setToastMessage('Đã gửi yêu cầu đặt phòng thành công. Vui lòng chờ Quản trị viên/Quản lý phê duyệt.');
     } else {
-      setQrData(booking);
+      setToastMessage(`Đặt phòng ${booking.roomCode || ''} thành công! Khi đến giờ, hãy quét mã QR tại cửa phòng để nhận phòng.`);
     }
     fetchRooms(); // Refresh room status
   };
@@ -391,12 +389,6 @@ export const SearchRoomsPage: React.FC = () => {
         onSuccess={handleBookingSuccess}
         defaultDate={date}
         defaultStartTime={startTime}
-      />
-
-      <QRModal
-        isOpen={!!qrData}
-        onClose={() => setQrData(null)}
-        booking={qrData}
       />
 
       <RoomTimelineModal

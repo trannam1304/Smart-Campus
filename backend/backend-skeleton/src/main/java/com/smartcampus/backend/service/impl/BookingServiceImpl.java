@@ -18,19 +18,25 @@ import com.smartcampus.backend.service.BookingService;
 import com.smartcampus.backend.service.EmailService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Date;
+import java.sql.Timestamp;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -158,11 +164,11 @@ public class BookingServiceImpl implements BookingService {
 
         if (isConference) {
             booking.setStatus(BookingStatus.PENDING_APPROVAL);
-            booking.setQrCode(null);
         } else {
             booking.setStatus(BookingStatus.CONFIRMED);
-            booking.setQrCode("QR-" + UUID.randomUUID().toString().substring(0, 12));
         }
+        // Không còn sinh mã QR theo từng lượt đặt; sinh viên sẽ quét mã QR tĩnh tại cửa phòng để check-in
+        booking.setQrCode(null);
 
         // Thêm thành viên (bao gồm cả chủ phòng, tránh trùng lặp)
         Set<Long> addedUserIds = new HashSet<>();
@@ -183,7 +189,7 @@ public class BookingServiceImpl implements BookingService {
         }
 
         if (booking.getStatus() == BookingStatus.CONFIRMED && owner != null && owner.getEmail() != null) {
-            emailService.sendBookingConfirmation(owner.getEmail(), booking.getQrCode(), null);
+            emailService.sendBookingConfirmation(owner.getEmail(), "BK-" + booking.getId(), null);
         }
 
         return toResponse(booking);
@@ -398,16 +404,182 @@ public class BookingServiceImpl implements BookingService {
     @Transactional(readOnly = true)
     public List<BookingResponse> getMyBookings(String userEmail) {
         User user = userRepository.findByEmail(userEmail)
-                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy người dùng với email: " + userEmail));
-        List<Booking> bookings = bookingRepository.findAllUserBookings(user.getId());
-        return bookings.stream().map(this::toResponse).toList();
+                .or(() -> userRepository.findByStudentCode(userEmail))
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy người dùng với tài khoản: " + userEmail));
+        return fetchBookingsFast(
+                "WHERE b.user_id = :userId OR EXISTS (SELECT 1 FROM booking_members bm2 WHERE bm2.booking_id = b.booking_id AND bm2.user_id = :userId)",
+                new MapSqlParameterSource("userId", user.getId()),
+                true
+        );
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<BookingResponse> getAllBookings() {
-        List<Booking> bookings = bookingRepository.findAllByOrderByStartTimeDesc();
-        return bookings.stream().map(this::toResponse).toList();
+        return fetchBookingsFast("", new MapSqlParameterSource(), false);
+    }
+
+    private List<BookingResponse> fetchBookingsFast(String whereClause, MapSqlParameterSource params, boolean includeMembers) {
+        String sql = """
+                SELECT b.booking_id, b.booking_date, b.start_time, b.end_time, b.num_people,
+                       b.purpose, b.status, b.qr_code, b.checkin_time, b.user_id,
+                       r.room_id, r.room_code, f.floor_number, rt.type_code, rt.type_name,
+                       u.full_name, u.student_code
+                FROM bookings b
+                JOIN rooms r ON r.room_id = b.room_id
+                LEFT JOIN floors f ON f.floor_id = r.floor_id
+                LEFT JOIN room_types rt ON rt.room_type_id = r.room_type_id
+                LEFT JOIN users u ON u.user_id = b.user_id
+                """ + " " + whereClause + " ORDER BY b.start_time DESC";
+
+        List<BookingResponse> responses = new ArrayList<>();
+        List<Long> bookingIds = new ArrayList<>();
+        Map<Long, Long> ownerIdByBooking = new HashMap<>();
+
+        jdbc.query(sql, params, rs -> {
+            long bId = rs.getLong("booking_id");
+            bookingIds.add(bId);
+
+            BookingResponse res = new BookingResponse();
+            res.setId(bId);
+            res.setBookingId(String.valueOf(bId));
+
+            Object roomIdObj = rs.getObject("room_id");
+            if (roomIdObj != null) {
+                res.setRoomId("ROOM-" + ((Number) roomIdObj).longValue());
+            }
+            String roomCode = rs.getString("room_code");
+            res.setRoomCode(roomCode);
+
+            Object floorObj = rs.getObject("floor_number");
+            int floorNum = 0;
+            if (floorObj != null) {
+                floorNum = ((Number) floorObj).intValue();
+            } else if (roomCode != null && roomCode.startsWith("L.")) {
+                try {
+                    String part = roomCode.substring(2);
+                    if (part.length() >= 3) {
+                        floorNum = Integer.parseInt(part.substring(0, 1));
+                    }
+                } catch (Exception ignored) {}
+            }
+            res.setFloor(floorNum);
+            res.setFloorCode(floorNum == 0 ? "G - Floor" : floorNum == 1 ? "1st - Floor" : floorNum == 2 ? "2nd - Floor" : floorNum == 3 ? "3rd - Floor" : floorNum + "th - Floor");
+            res.setBuilding("Thư Viện Thông Minh");
+
+            String typeCode = rs.getString("type_code");
+            if ("CONFERENCE".equalsIgnoreCase(typeCode)) {
+                res.setRoomType("Phòng hội nghị");
+            } else if ("PRESENTATION".equalsIgnoreCase(typeCode)) {
+                res.setRoomType("Phòng thuyết trình");
+            } else if ("VIDEO_ROOM".equalsIgnoreCase(typeCode)) {
+                res.setRoomType("Phòng video");
+            } else if ("INDIVIDUAL".equalsIgnoreCase(typeCode)) {
+                res.setRoomType("Phòng tự học");
+            } else {
+                res.setRoomType(roomCode != null && (roomCode.endsWith("06") || roomCode.endsWith("03")) ? "Phòng hội nghị" : "Phòng học nhóm");
+            }
+
+            Object ownerIdObj = rs.getObject("user_id");
+            if (ownerIdObj != null) {
+                long ownerId = ((Number) ownerIdObj).longValue();
+                ownerIdByBooking.put(bId, ownerId);
+                res.setStudentId(String.valueOf(ownerId));
+            }
+            res.setStudentName(rs.getString("full_name"));
+            res.setStudentCode(rs.getString("student_code"));
+
+            Date sqlDate = rs.getDate("booking_date");
+            Timestamp startTs = rs.getTimestamp("start_time");
+            Timestamp endTs = rs.getTimestamp("end_time");
+            LocalDate bDate = sqlDate != null
+                    ? sqlDate.toLocalDate()
+                    : (startTs != null ? startTs.toLocalDateTime().toLocalDate() : LocalDate.now(TZ));
+            res.setDate(bDate.toString());
+
+            if (startTs != null) {
+                res.setStartTime(LocalDateTime.of(bDate, startTs.toLocalDateTime().toLocalTime()));
+            }
+            if (endTs != null) {
+                res.setEndTime(LocalDateTime.of(bDate, endTs.toLocalDateTime().toLocalTime()));
+            }
+
+            int numPeople = rs.getInt("num_people");
+            res.setNumberOfPeople(numPeople);
+            res.setOccupancy(numPeople);
+            res.setPurpose(rs.getString("purpose"));
+
+            String statusStr = rs.getString("status");
+            if (statusStr == null) statusStr = "PENDING_APPROVAL";
+            res.setStatus(statusStr);
+            res.setBookingStatus(statusStr);
+
+            res.setQrCode(null);
+            res.setQrCodeUrl(null);
+            res.setQrCodeData(null);
+
+            boolean isUsed = "IN_USE".equals(statusStr) || "COMPLETED".equals(statusStr);
+            res.setCheckedInCount(isUsed ? 1 : 0);
+            res.setTotalMembers(Math.max(1, numPeople));
+
+            Timestamp checkinTs = rs.getTimestamp("checkin_time");
+            if (checkinTs != null) {
+                res.setCheckInTime(checkinTs.toLocalDateTime().toString());
+            }
+
+            responses.add(res);
+        });
+
+        if (!includeMembers || bookingIds.isEmpty()) {
+            return responses;
+        }
+
+        // Batch-load thành viên trong 1 truy vấn duy nhất (tránh N+1)
+        Map<Long, List<BookingResponse.MemberInfo>> membersByBooking = new HashMap<>();
+        String memberSql = bookingIds.size() <= 1000
+                ? "SELECT bm.booking_id, u.user_id, u.student_code, u.full_name FROM booking_members bm JOIN users u ON u.user_id = bm.user_id WHERE bm.booking_id IN (:ids)"
+                : "SELECT bm.booking_id, u.user_id, u.student_code, u.full_name FROM booking_members bm JOIN users u ON u.user_id = bm.user_id";
+        MapSqlParameterSource memberParams = bookingIds.size() <= 1000
+                ? new MapSqlParameterSource("ids", bookingIds)
+                : new MapSqlParameterSource();
+
+        Map<Long, BookingResponse> respById = new HashMap<>(responses.size());
+        for (BookingResponse r : responses) {
+            respById.put(r.getId(), r);
+        }
+
+        jdbc.query(memberSql, memberParams, rs -> {
+            long bId = rs.getLong("booking_id");
+            BookingResponse parent = respById.get(bId);
+            if (parent == null) return;
+
+            long mUid = rs.getLong("user_id");
+            String stCode = rs.getString("student_code");
+            String stName = rs.getString("full_name");
+            String st = parent.getStatus();
+            boolean isUsed = "IN_USE".equals(st) || "COMPLETED".equals(st);
+
+            List<BookingResponse.MemberInfo> list = membersByBooking.computeIfAbsent(bId, k -> new ArrayList<>());
+            Long ownerId = ownerIdByBooking.get(bId);
+            boolean isLeader = isUsed && ((ownerId != null && ownerId == mUid) || list.isEmpty());
+
+            list.add(BookingResponse.MemberInfo.builder()
+                    .studentCode(stCode)
+                    .studentName(stName)
+                    .qrCode(null)
+                    .checkedInAt(isLeader ? parent.getCheckInTime() : null)
+                    .build());
+        });
+
+        for (BookingResponse r : responses) {
+            List<BookingResponse.MemberInfo> list = membersByBooking.get(r.getId());
+            if (list != null && !list.isEmpty()) {
+                r.setMembers(list);
+                r.setTotalMembers(list.size());
+            }
+        }
+
+        return responses;
     }
 
     @Override
@@ -416,9 +588,7 @@ public class BookingServiceImpl implements BookingService {
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy đơn đặt phòng: " + bookingId));
 
         booking.setStatus(BookingStatus.CONFIRMED);
-        if (booking.getQrCode() == null || booking.getQrCode().isEmpty()) {
-            booking.setQrCode("QR-" + UUID.randomUUID().toString().substring(0, 12));
-        }
+        booking.setQrCode(null);
 
         Optional<User> adminOpt = userRepository.findByEmail(adminEmail);
         if (adminOpt.isPresent()) {
@@ -428,7 +598,7 @@ public class BookingServiceImpl implements BookingService {
 
         Booking saved = bookingRepository.save(booking);
         if (saved.getUser() != null && saved.getUser().getEmail() != null) {
-            emailService.sendBookingConfirmation(saved.getUser().getEmail(), saved.getQrCode(), null);
+            emailService.sendBookingConfirmation(saved.getUser().getEmail(), "BK-" + saved.getId(), null);
         }
         return toResponse(saved);
     }
@@ -536,16 +706,9 @@ public class BookingServiceImpl implements BookingService {
         res.setStatus(booking.getStatus() != null ? booking.getStatus().name() : "PENDING_APPROVAL");
         res.setBookingStatus(res.getStatus());
 
-        boolean isApproved = (booking.getStatus() == BookingStatus.CONFIRMED || booking.getStatus() == BookingStatus.IN_USE);
-        if (isApproved && booking.getQrCode() != null && !booking.getQrCode().isEmpty()) {
-            res.setQrCode(booking.getQrCode());
-            res.setQrCodeUrl(booking.getQrCode());
-            res.setQrCodeData(booking.getQrCode());
-        } else {
-            res.setQrCode(null);
-            res.setQrCodeUrl(null);
-            res.setQrCodeData(null);
-        }
+        res.setQrCode(null);
+        res.setQrCodeUrl(null);
+        res.setQrCodeData(null);
 
         int totalMembers = (booking.getBookingMembers() != null && !booking.getBookingMembers().isEmpty())
                 ? booking.getBookingMembers().size()
@@ -571,7 +734,7 @@ public class BookingServiceImpl implements BookingService {
                         return BookingResponse.MemberInfo.builder()
                                 .studentCode(bm.getUser().getStudentCode())
                                 .studentName(bm.getUser().getFullName())
-                                .qrCode(isApproved ? ("SMART-CAMPUS-" + booking.getId() + "-" + bm.getUser().getStudentCode()) : null)
+                                .qrCode(null)
                                 .checkedInAt(isLeader && booking.getCheckinTime() != null ? booking.getCheckinTime().toString() : null)
                                 .build();
                     })

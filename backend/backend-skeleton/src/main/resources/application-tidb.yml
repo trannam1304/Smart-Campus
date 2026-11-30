@@ -4,6 +4,13 @@ spring:
     username: ${TIDB_USERNAME:gWJcfxHWkQ8ShBh.root}
     password: ${TIDB_PASSWORD:benE9XWvcfxTK5Wv}
     driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 5
+      minimum-idle: 2
+      connection-timeout: 15000
+      max-lifetime: 240000
+      keepalive-time: 60000
+      validation-timeout: 5000
 
   jpa:
     hibernate:

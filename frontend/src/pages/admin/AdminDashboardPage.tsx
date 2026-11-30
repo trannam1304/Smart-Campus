@@ -705,7 +705,7 @@ export const AdminDashboardPage: React.FC = () => {
                 <div>
                   <h3 className="text-base font-bold text-slate-900">Duyệt Đơn Đặt Phòng Hội Nghị</h3>
                   <p className="text-xs text-slate-500">
-                    Phòng hội nghị (L.106, L.506) yêu cầu phê duyệt từ Quản trị viên trước khi cấp mã QR và cho phép check-in.
+                    Phòng hội nghị (L.106, L.506) yêu cầu phê duyệt từ Quản trị viên trước khi cho phép nhận phòng.
                   </p>
                 </div>
                 <span className="text-xs font-bold px-3 py-1.5 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 self-start sm:self-auto">

@@ -23,8 +23,8 @@ public class BookingAutoReleaseScheduler {
 
     private final CheckinService checkinService;
 
-    // Chạy định kỳ mỗi 30 giây
-    @Scheduled(fixedRate = 30000)
+    // Chạy định kỳ mỗi 1 phút (tự động thu hồi đơn CONFIRMED quá hạn 15 phút và đơn IN_USE hết giờ)
+    @Scheduled(fixedRate = 60000)
     public void scheduleAutoRelease() {
         try {
             int count = checkinService.autoReleaseExpiredBookings();

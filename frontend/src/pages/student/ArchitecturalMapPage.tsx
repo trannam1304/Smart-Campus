@@ -3,7 +3,6 @@ import { useBooking } from '../../context/BookingContext';
 import { InteractiveFloorPlan } from '../../components/booking/InteractiveFloorPlan';
 import { BookingModal } from '../../components/booking/BookingModal';
 import { Toast } from '../../components/ui/Toast';
-import { QRModal } from '../../components/booking/QRModal';
 import { Room } from '../../types/booking';
 import { campusFloors } from '../../data/floors';
 import { MapPin, Info } from 'lucide-react';
@@ -26,14 +25,13 @@ export const ArchitecturalMapPage: React.FC = () => {
     setIsBookingOpen(true);
   };
 
-  const [qrData, setQrData] = useState<any>(null);
   const [refreshKey, setRefreshKey] = useState<number>(0);
 
   const handleBookingSuccess = (booking: any) => {
     if (booking.bookingStatus === 'PENDING_APPROVAL' || booking.status === 'PENDING_APPROVAL') {
       setToastMessage('Đã gửi yêu cầu đặt phòng thành công. Vui lòng chờ Quản trị viên/Quản lý phê duyệt.');
     } else {
-      setQrData(booking);
+      setToastMessage(`Đặt phòng ${booking.roomCode || ''} thành công! Khi đến giờ, hãy quét mã QR tại cửa phòng để nhận phòng.`);
     }
     setRefreshKey((prev) => prev + 1);
   };
@@ -109,12 +107,6 @@ export const ArchitecturalMapPage: React.FC = () => {
         onSuccess={handleBookingSuccess}
         defaultDate={defaultDate}
         defaultStartTime={defaultTime}
-      />
-
-      <QRModal
-        isOpen={!!qrData}
-        onClose={() => setQrData(null)}
-        booking={qrData}
       />
 
       {toastMessage && (

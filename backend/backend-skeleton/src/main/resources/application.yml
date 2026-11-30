@@ -31,6 +31,9 @@ app:
     auto-release-minutes: 15   # FR-5.3
     checkin-early-limit-minutes: 15   # FR-5.2
 
+  qr:
+    secret: ${QR_SECRET_KEY:smart-campus-room-qr-secret-key-2026}
+
 logging:
   level:
     com.smartcampus.backend: DEBUG

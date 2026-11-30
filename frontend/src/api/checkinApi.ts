@@ -37,6 +37,7 @@ export const checkinQrApi = async (
   try {
     // Gọi endpoint chuẩn Backend Spring Boot: POST /api/bookings/check-in
     const res: any = await axiosClient.post('/bookings/check-in', {
+      qrPayload: data.qrData,
       qrCode: data.qrData,
     });
     const d = res.data;

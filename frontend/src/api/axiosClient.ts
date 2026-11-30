@@ -28,7 +28,7 @@ export const getAccessToken = () => inMemoryAccessToken;
 
 const axiosClient = axios.create({
   baseURL,
-  timeout: 25000,
+  timeout: 30000,
   withCredentials: true, // Tự động gửi và nhận HttpOnly Cookie (Refresh Token)
   headers: {
     'Content-Type': 'application/json',

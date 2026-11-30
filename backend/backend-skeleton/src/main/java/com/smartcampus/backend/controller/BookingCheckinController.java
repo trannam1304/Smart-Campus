@@ -7,6 +7,8 @@ import com.smartcampus.backend.service.CheckinService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 
 /**
@@ -30,8 +32,11 @@ public class BookingCheckinController {
     // Body: { qrCode }
     // ------------------------------------------------------------------
     @PostMapping("/check-in")
-    public ResponseEntity<ApiResponse<CheckinResponse>> checkIn(@Valid @RequestBody CheckinRequest request) {
-        CheckinResponse result = checkinService.checkIn(request.getQrCode());
+    public ResponseEntity<ApiResponse<CheckinResponse>> checkIn(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @Valid @RequestBody CheckinRequest request) {
+        String userEmail = userDetails != null ? userDetails.getUsername() : null;
+        CheckinResponse result = checkinService.checkIn(request.resolveQrPayload(), userEmail);
         return ResponseEntity.ok(ApiResponse.ok(result));
     }
 

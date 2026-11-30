@@ -9,9 +9,12 @@ import com.smartcampus.backend.dto.response.CheckinResponse;
 public interface CheckinService {
 
     /**
-     * Check-in nhận phòng bằng mã QR (FR-5.2).
+     * Check-in nhận phòng bằng mã QR tĩnh tại cửa phòng (FR-5.2).
+     *
+     * @param qrPayload JSON payload chứa roomId, floor, sig HMAC-SHA256
+     * @param userEmail email (subject) lấy từ JWT của sinh viên đang đăng nhập
      */
-    CheckinResponse checkIn(String qrCode);
+    CheckinResponse checkIn(String qrPayload, String userEmail);
 
     /**
      * Trả phòng sớm / Check-out kết thúc lượt đặt.

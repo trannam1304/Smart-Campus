@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { QRModal } from '../../components/booking/QRModal';
 import { Toast } from '../../components/ui/Toast';
 import { Booking } from '../../types/booking';
 import {
@@ -171,13 +171,11 @@ const formatDateHeader = (dateStr: string) => {
 };
 
 export const MyBookingsPage: React.FC = () => {
+  const navigate = useNavigate();
   const { user } = useAuth();
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
-  const [selectedBooking, setSelectedBooking] = useState<Booking | null>(null);
-  const [isQRModalOpen, setIsQRModalOpen] = useState(false);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'error'>('success');
@@ -229,11 +227,6 @@ export const MyBookingsPage: React.FC = () => {
   useEffect(() => {
     fetchBookings();
   }, [fetchBookings]);
-
-  const handleShowQR = (b: Booking) => {
-    setSelectedBooking(b);
-    setIsQRModalOpen(true);
-  };
 
   const handleCheckout = async (bookingId: string) => {
     setLoadingCheckout(bookingId);
@@ -333,7 +326,7 @@ export const MyBookingsPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-black text-slate-900">Lịch Đặt Phòng Của Tôi</h1>
           <p className="text-xs text-slate-500 font-medium mt-1">
-            Theo dõi, quản lý tiến độ phê duyệt và mã QR điểm danh các lượt đặt phòng học nhóm của bạn
+            Theo dõi, quản lý tiến độ phê duyệt và quét mã QR tại cửa phòng để nhận phòng cho các lượt đặt của bạn
           </p>
         </div>
       </div>
@@ -589,7 +582,7 @@ export const MyBookingsPage: React.FC = () => {
                               <span>Đang chờ Quản trị viên/Quản lý duyệt</span>
                             </div>
                             <p className="text-[11px] text-amber-700 leading-relaxed">
-                              Đơn đặt phòng cần được phê duyệt trước khi sử dụng. Mã QR nhận phòng sẽ tự động được cấp sau khi đơn được duyệt.
+                              Đơn đặt phòng cần được phê duyệt trước khi sử dụng. Sau khi được duyệt, bạn có thể quét mã QR tại cửa phòng để nhận phòng khi đến giờ.
                             </p>
                           </div>
                         )}
@@ -689,11 +682,11 @@ export const MyBookingsPage: React.FC = () => {
                         {b.status === 'CONFIRMED' && (
                           <div className="flex gap-2 w-full">
                             <button
-                              onClick={() => handleShowQR(b)}
+                              onClick={() => navigate('/checkin')}
                               className="flex-1 py-2.5 px-4 rounded-xl bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition-colors flex items-center justify-center gap-2 shadow-sm min-h-[44px]"
                             >
                               <QrCode className="w-4 h-4 text-blue-400" />
-                              <span>Xem mã QR điểm danh</span>
+                              <span>Quét mã QR nhận phòng</span>
                             </button>
                             <button
                               onClick={() => handleCheckout(b.id)}
@@ -725,12 +718,6 @@ export const MyBookingsPage: React.FC = () => {
           ))}
         </div>
       )}
-
-      <QRModal
-        isOpen={isQRModalOpen}
-        onClose={() => setIsQRModalOpen(false)}
-        booking={selectedBooking}
-      />
 
       {toastMessage && (
         <Toast message={toastMessage} type={toastType} onClose={() => setToastMessage(null)} />

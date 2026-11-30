@@ -602,7 +602,7 @@ describe('adminAnalytics', () => {
       expect(r001.percentage).toBe(16);
     });
 
-    it('(b) only counts CONFIRMED and IN_USE bookings, ignoring other statuses', () => {
+    it('(b) counts CONFIRMED, IN_USE, COMPLETED and COMPLETED_FORCE bookings, ignoring PENDING and CANCELLED statuses', () => {
       const testRooms: Room[] = [
         {
           id: 'r-101',
@@ -651,8 +651,14 @@ describe('adminAnalytics', () => {
       const result = calculateRoomUtilization(testRooms, bookings, '2026-11-02');
       const r101 = result[0];
 
-      // Only CONFIRMED (60) + IN_USE (60) = 120 min
-      expect(r101.totalBookedMinutes).toBe(120);
+      // CONFIRMED (60) + IN_USE (60) + COMPLETED (60) = 180 min
+      expect(r101.totalBookedMinutes).toBe(180);
+
+      const kpi = calculateKPISummary(testRooms, bookings, [], '2026-11-02');
+      expect(kpi.activeBookingsToday).toBe(3);
+
+      const hourly = calculateHourlyBookings(bookings, '2026-11-02');
+      expect(hourly.hours.find((h) => h.time === '08:00')?.count).toBe(3);
     });
 
     it('(c) ignores bookings on different dates', () => {

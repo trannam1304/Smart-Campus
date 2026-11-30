@@ -82,8 +82,23 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
 
     List<Booking> findByStatusAndEndTimeBefore(BookingStatus status, LocalDateTime threshold);
 
-    // FR-5.2: Tìm booking qua mã QR quét
+    // FR-5.2: Tìm booking qua mã QR quét (legacy)
     Optional<Booking> findByQrCode(String qrCode);
+
+    // FR-5.2: Tìm các đơn đặt phòng của sinh viên (chủ phòng hoặc thành viên nhóm) tại một phòng cụ thể
+    @Query("""
+        SELECT DISTINCT b FROM Booking b
+        WHERE b.room.id = :roomId
+          AND b.status IN (:statuses)
+          AND (b.user.id = :userId OR EXISTS (
+              SELECT 1 FROM BookingMember m WHERE m.booking = b AND m.user.id = :userId
+          ))
+        ORDER BY b.startTime ASC
+        """)
+    List<Booking> findUserBookingsForRoomAndStatuses(
+            @Param("roomId") Long roomId,
+            @Param("userId") Long userId,
+            @Param("statuses") List<BookingStatus> statuses);
 
     @Transactional
     @Query("UPDATE Booking b SET b.status = :status WHERE b.id = :id")

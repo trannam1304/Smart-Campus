@@ -1,6 +1,13 @@
 import { Room, Booking, FloorData } from '../types/booking';
 import { FLOOR_HOURS } from '../config/bookingRules';
 
+export const VALID_ANALYTICS_STATUSES = new Set([
+  'CONFIRMED',
+  'IN_USE',
+  'COMPLETED',
+  'COMPLETED_FORCE',
+]);
+
 /**
  * Chuyển đổi chuỗi "HH:mm" thành số phút trong ngày
  */
@@ -104,12 +111,12 @@ export const calculateFloorUtilization = (
     const openMinutesPerRoom = calculateDurationMinutes(hours.open, hours.close);
     const totalOpenMinutes = openMinutesPerRoom * totalRooms;
 
-    // Tổng số phút đã đặt trong ngày bởi các booking CONFIRMED hoặc IN_USE
+    // Tổng số phút đã đặt trong ngày bởi các booking hợp lệ (CONFIRMED, IN_USE, COMPLETED, COMPLETED_FORCE)
     const dayBookings = bookings.filter(
       (b) =>
         b.floor === floorNum &&
         b.date === selectedDate &&
-        (b.status === 'CONFIRMED' || b.status === 'IN_USE')
+        VALID_ANALYTICS_STATUSES.has(b.status)
     );
 
     let totalBookedMinutes = 0;
@@ -152,12 +159,12 @@ export const calculateRoomUtilization = (
     const hours = floorHoursConfig[room.floor] || { open: '07:30', close: '20:00' };
     const totalOpenMinutes = calculateDurationMinutes(hours.open, hours.close);
 
-    // Chỉ tính booking CONFIRMED hoặc IN_USE đúng selectedDate và đúng phòng (khớp theo roomId hoặc roomCode)
+    // Tính booking hợp lệ (CONFIRMED, IN_USE, COMPLETED, COMPLETED_FORCE) đúng selectedDate và đúng phòng
     const roomBookings = bookings.filter(
       (b) =>
         (b.roomId === room.id || b.roomCode === room.roomCode) &&
         b.date === selectedDate &&
-        (b.status === 'CONFIRMED' || b.status === 'IN_USE')
+        VALID_ANALYTICS_STATUSES.has(b.status)
     );
 
     let totalBookedMinutes = 0;
@@ -210,7 +217,7 @@ export const calculateHourlyBookings = (
   const dayBookings = bookings.filter(
     (b) =>
       b.date === selectedDate &&
-      (b.status === 'CONFIRMED' || b.status === 'IN_USE')
+      VALID_ANALYTICS_STATUSES.has(b.status)
   );
 
   const hours: HourlyBookingItem[] = [];
@@ -263,11 +270,11 @@ export const calculateKPISummary = (
   const maintenanceRooms = rooms.filter((r) => r.maintenance || r.status === 'MAINTENANCE').length;
   const availableRooms = Math.max(0, totalRooms - maintenanceRooms);
 
-  // Lượt đặt đang hoạt động trong ngày được chọn (CONFIRMED hoặc IN_USE)
+  // Lượt đặt hợp lệ trong ngày được chọn (CONFIRMED, IN_USE, COMPLETED, COMPLETED_FORCE)
   const activeBookingsToday = bookings.filter(
     (b) =>
       b.date === selectedDate &&
-      (b.status === 'CONFIRMED' || b.status === 'IN_USE')
+      VALID_ANALYTICS_STATUSES.has(b.status)
   ).length;
 
   // Đơn chờ duyệt toàn hệ thống
@@ -287,10 +294,10 @@ export const calculateKPISummary = (
 
   const isToday = selectedDate === todayStr;
 
-  // Lượt đặt đang diễn ra tại thời điểm xem
+  // Lượt đặt trong ngày được chọn (lọc theo khung giờ hiện tại nếu xem đúng ngày hôm nay)
   const ongoingBookings = bookings.filter((b) => {
     if (b.date !== selectedDate) return false;
-    if (b.status !== 'CONFIRMED' && b.status !== 'IN_USE') return false;
+    if (!VALID_ANALYTICS_STATUSES.has(b.status)) return false;
     if (isToday) {
       return nowTimeStr >= b.startTime && nowTimeStr < b.endTime;
     }
@@ -315,13 +322,6 @@ export const calculateKPISummary = (
   };
 };
 
-const VALID_DENSITY_STATUSES = new Set([
-  'CONFIRMED',
-  'IN_USE',
-  'COMPLETED',
-  'COMPLETED_FORCE',
-]);
-
 /**
  * Tính mật độ số lượng sinh viên đặt phòng theo từng ngày trong tháng được chọn (YYYY-MM).
  * Tính tổng số sinh viên (numberOfPeople) và số lượt đặt phòng hợp lệ cho mỗi ngày 1..daysInMonth.
@@ -341,7 +341,7 @@ export const calculateMonthlyStudentDensity = (
     (b) =>
       typeof b.date === 'string' &&
       b.date.startsWith(`${normalizedMonth}-`) &&
-      VALID_DENSITY_STATUSES.has(b.status)
+      VALID_ANALYTICS_STATUSES.has(b.status)
   );
 
   const byDay = new Map<number, { studentCount: number; bookingCount: number }>();

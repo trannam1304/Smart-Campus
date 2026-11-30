@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Toast } from '../../components/ui/Toast';
-import { CheckCircle2, Camera, AlertCircle, Loader2, QrCode } from 'lucide-react';
+import { CheckCircle2, Camera, AlertCircle, Loader2, QrCode, ImageUp, CalendarCheck } from 'lucide-react';
 import { Html5Qrcode } from 'html5-qrcode';
-import { checkinQrApi, CheckinQrResponse } from '../../api/checkinApi';
+import { checkinQrApi } from '../../api/checkinApi';
 import { getErrorMessage } from '../../api/errorMessages';
 
 interface ScanResultState {
@@ -20,7 +21,7 @@ interface ScanResultState {
 }
 
 export const QRScannerPage: React.FC = () => {
-  const [manualCode, setManualCode] = useState('');
+  const navigate = useNavigate();
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastType, setToastType] = useState<'success' | 'error'>('success');
   const [isScanning, setIsScanning] = useState(false);
@@ -31,22 +32,23 @@ export const QRScannerPage: React.FC = () => {
   const [scanResult, setScanResult] = useState<ScanResultState | null>(null);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scanRegionId = 'qr-reader';
+  const fileScanRegionId = 'qr-file-reader';
 
   useEffect(() => {
-    // Check for cameras
     Html5Qrcode.getCameras()
       .then((devices) => {
         if (devices && devices.length) {
           setHasCamera(true);
         } else {
           setHasCamera(false);
-          setCamError('Không tìm thấy camera trên thiết bị này.');
+          setCamError('Không tìm thấy camera trên thiết bị này. Bạn có thể chọn ảnh mã QR phòng để quét.');
         }
       })
       .catch(() => {
         setHasCamera(false);
-        setCamError('Trình duyệt không hỗ trợ hoặc bạn đã từ chối quyền truy cập camera.');
+        setCamError('Trình duyệt không hỗ trợ hoặc bạn đã từ chối quyền truy cập camera. Bạn có thể chọn ảnh mã QR phòng để quét.');
       });
   }, []);
 
@@ -94,6 +96,27 @@ export const QRScannerPage: React.FC = () => {
     }
   };
 
+  const handleScanImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setScanResult(null);
+    setIsLoading(true);
+    try {
+      const html5QrCode = new Html5Qrcode(fileScanRegionId);
+      const decodedText = await html5QrCode.scanFile(file, false);
+      html5QrCode.clear();
+      await processQRCode(decodedText, true);
+    } catch (err) {
+      setIsLoading(false);
+      const msg = 'Không đọc được mã QR từ ảnh đã chọn. Vui lòng chọn đúng ảnh mã QR tĩnh của phòng.';
+      setToastType('error');
+      setToastMessage(msg);
+      setScanResult({ status: 'ERROR', msg });
+    }
+  };
+
   useEffect(() => {
     return () => {
       if (scannerRef.current) {
@@ -103,13 +126,13 @@ export const QRScannerPage: React.FC = () => {
     };
   }, []);
 
-  const processQRCode = async (code: string) => {
-    if (!code.trim() || isLoading) return;
+  const processQRCode = async (code: string, keepLoadingState = false) => {
+    if (!code.trim() || (isLoading && !keepLoadingState)) return;
     setIsLoading(true);
 
     try {
       const now = new Date();
-      const tzOffset = 7 * 60; // minutes
+      const tzOffset = 7 * 60;
       const localTime = new Date(now.getTime() + tzOffset * 60 * 1000);
       const scannedAt = localTime.toISOString().replace('Z', '+07:00');
 
@@ -126,26 +149,17 @@ export const QRScannerPage: React.FC = () => {
           status: 'SUCCESS',
           bookingId: res.data.bookingId,
           roomCode: res.data.roomCode,
-          checkInTime: res.data.checkInTime || now.toLocaleTimeString(),
+          checkInTime: res.data.checkInTime || now.toLocaleTimeString('vi-VN'),
           student: res.data.student,
           checkedInCount: res.data.checkedInCount,
           totalMembers: res.data.totalMembers,
-          msg: 'Điểm danh thành công',
+          msg: res.message || 'Check-in nhận phòng thành công',
         });
       } else {
         const errorMsg = getErrorMessage(res);
         setToastType('error');
-
-        if ((res as any).errorCode === 'ERR_OUTSIDE_GRACE_PERIOD') {
-          setScanResult({
-            status: 'ERROR',
-            msg: res.message || 'Chưa đến giờ check-in hoặc đã quá hạn 15 phút so với giờ bắt đầu.',
-          });
-          setToastMessage(res.message || 'Lượt đặt đã ngoài thời gian cho phép check-in.');
-        } else {
-          setScanResult({ status: 'ERROR', msg: errorMsg });
-          setToastMessage(errorMsg);
-        }
+        setScanResult({ status: 'ERROR', msg: errorMsg });
+        setToastMessage(errorMsg);
       }
     } catch (err) {
       const msg = getErrorMessage(err);
@@ -154,16 +168,25 @@ export const QRScannerPage: React.FC = () => {
       setScanResult({ status: 'ERROR', msg });
     } finally {
       setIsLoading(false);
-      setManualCode('');
     }
   };
 
   return (
     <div className="max-w-xl mx-auto px-4 py-8 space-y-6">
+      {/* Container ẩn phục vụ giải mã QR từ file ảnh */}
+      <div id={fileScanRegionId} className="hidden" />
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleScanImageFile}
+        className="hidden"
+      />
+
       <div className="text-center space-y-2">
-        <h1 className="text-2xl font-black text-slate-900">Điểm Danh Quét Mã QR</h1>
+        <h1 className="text-2xl font-black text-slate-900">Quét Mã QR Nhận Phòng</h1>
         <p className="text-xs text-slate-500 font-medium">
-          Quét mã QR cá nhân tại cửa phòng hoặc nhập mã thủ công để bắt đầu sử dụng phòng.
+          Quét mã QR tĩnh dán tại cửa phòng bằng camera hoặc chọn ảnh QR của phòng để xác thực nhận phòng (từ sớm 15 phút đến trễ 15 phút so với giờ đặt).
         </p>
       </div>
 
@@ -171,48 +194,67 @@ export const QRScannerPage: React.FC = () => {
         {isLoading ? (
           <div className="flex flex-col items-center justify-center">
             <Loader2 className="w-12 h-12 text-blue-500 animate-spin mb-4" />
-            <p className="text-sm font-bold">Đang xử lý điểm danh...</p>
+            <p className="text-sm font-bold">Đang xác thực mã QR và đơn đặt phòng...</p>
           </div>
         ) : scanResult ? (
           <div className="flex flex-col items-center justify-center space-y-4 max-w-md">
             {scanResult.status === 'ERROR' ? (
               <>
                 <AlertCircle className="w-16 h-16 text-rose-500 mb-2" />
-                <h3 className="text-lg font-bold text-rose-400">Thất bại</h3>
+                <h3 className="text-lg font-bold text-rose-400">Check-in thất bại</h3>
                 <p className="text-sm text-slate-300 px-4">{scanResult.msg}</p>
-                <button
-                  onClick={() => {
-                    setScanResult(null);
-                    startScanner();
-                  }}
-                  className="mt-6 px-6 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold text-xs transition-colors"
-                >
-                  Quét lại
-                </button>
+                <div className="mt-4 flex flex-wrap gap-2 justify-center">
+                  {hasCamera && (
+                    <button
+                      onClick={() => {
+                        setScanResult(null);
+                        startScanner();
+                      }}
+                      className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold text-xs transition-colors"
+                    >
+                      Quét lại bằng camera
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setScanResult(null);
+                      fileInputRef.current?.click();
+                    }}
+                    className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition-colors flex items-center gap-1.5"
+                  >
+                    <ImageUp className="w-4 h-4" /> Chọn ảnh QR khác
+                  </button>
+                </div>
               </>
             ) : (
               <>
                 <CheckCircle2 className="w-16 h-16 text-emerald-400 mb-2" />
                 <h3 className="text-lg font-bold text-emerald-400">
-                  Điểm danh thành công: {scanResult.student?.studentName} ({scanResult.student?.studentCode})
+                  Nhận phòng thành công!
                 </h3>
+                <p className="text-sm text-slate-200">
+                  Sinh viên: <strong className="text-white">{scanResult.student?.studentName}</strong>
+                  {scanResult.student?.studentCode ? ` (${scanResult.student.studentCode})` : ''}
+                </p>
                 <p className="text-sm text-slate-300">
                   Phòng: <strong className="text-white">{scanResult.roomCode}</strong>
                 </p>
-                <p className="text-xs text-slate-400">Thời gian: {scanResult.checkInTime}</p>
-                <div className="mt-2 inline-block px-4 py-1.5 rounded-full bg-emerald-950/80 border border-emerald-800 text-xs font-bold text-emerald-300">
-                  {scanResult.checkedInCount}/{scanResult.totalMembers} đã điểm danh
-                </div>
+                <p className="text-xs text-slate-400">Thời gian check-in: {scanResult.checkInTime}</p>
 
-                <button
-                  onClick={() => {
-                    setScanResult(null);
-                    startScanner();
-                  }}
-                  className="mt-6 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition-colors shadow-lg shadow-blue-500/20"
-                >
-                  Quét người tiếp theo
-                </button>
+                <div className="mt-4 flex flex-wrap gap-2 justify-center">
+                  <button
+                    onClick={() => navigate('/my-bookings')}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors flex items-center gap-1.5 shadow-lg shadow-emerald-500/20"
+                  >
+                    <CalendarCheck className="w-4 h-4" /> Xem lịch đặt của tôi
+                  </button>
+                  <button
+                    onClick={() => setScanResult(null)}
+                    className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-xs transition-colors"
+                  >
+                    Quét phòng khác
+                  </button>
+                </div>
               </>
             )}
           </div>
@@ -231,51 +273,37 @@ export const QRScannerPage: React.FC = () => {
           </div>
         ) : (
           <div className="flex flex-col items-center">
-            <div className="w-64 h-64 mx-auto rounded-2xl border-2 border-dashed border-slate-700 flex flex-col items-center justify-center bg-slate-950/60 mb-6">
+            <div className="w-60 h-60 mx-auto rounded-2xl border-2 border-dashed border-slate-700 flex flex-col items-center justify-center bg-slate-950/60 mb-6">
               <QrCode className="w-16 h-16 text-slate-600 mb-4" />
-              <span className="text-xs font-semibold text-slate-400 px-8">
-                Nhấn nút bên dưới để mở camera
+              <span className="text-xs font-semibold text-slate-400 px-6">
+                Hướng camera vào mã QR tại cửa phòng hoặc tải ảnh QR lên
               </span>
             </div>
 
             {camError && (
-              <div className="mb-4 text-xs font-semibold text-rose-400 bg-rose-950/50 px-4 py-2 rounded-lg border border-rose-900">
+              <div className="mb-4 text-xs font-semibold text-rose-400 bg-rose-950/50 px-4 py-2 rounded-lg border border-rose-900 max-w-md">
                 {camError}
               </div>
             )}
 
-            <button
-              onClick={startScanner}
-              className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm transition-all shadow-lg shadow-blue-500/20 flex items-center gap-2"
-            >
-              <Camera className="w-4 h-4" /> Bật Camera Quét Mã
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                onClick={startScanner}
+                disabled={!hasCamera}
+                className="px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm transition-all shadow-lg shadow-blue-500/20 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Camera className="w-4 h-4" /> Bật Camera Quét Mã
+              </button>
+
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-bold text-sm transition-all flex items-center gap-2"
+              >
+                <ImageUp className="w-4 h-4 text-emerald-400" /> Chọn Ảnh Mã QR (Demo)
+              </button>
+            </div>
           </div>
         )}
-      </div>
-
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-        <h3 className="text-sm font-bold text-slate-900">Dự Phòng: Nhập Mã QR Thủ Công</h3>
-        <p className="text-xs text-slate-500">
-          Nếu camera không hoạt động, bạn có thể nhập thủ công chuỗi mã QR cá nhân hiển thị dưới mã QR.
-        </p>
-        <div className="flex gap-2">
-          <input
-            type="text"
-            placeholder="VD: SMART-CAMPUS-BK-8901-52100888"
-            value={manualCode}
-            onChange={(e) => setManualCode(e.target.value)}
-            disabled={isLoading}
-            className="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:opacity-50"
-          />
-          <button
-            onClick={() => processQRCode(manualCode)}
-            disabled={!manualCode.trim() || isLoading}
-            className="py-2.5 px-5 rounded-xl bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition-colors disabled:opacity-50"
-          >
-            Điểm danh
-          </button>
-        </div>
       </div>
 
       {toastMessage && (
